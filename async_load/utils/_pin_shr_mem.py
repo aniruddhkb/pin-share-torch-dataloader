@@ -113,6 +113,12 @@ class PinshBuffer:
             dtype (torch.dtype): Data type of the tensor.
 
         """
+        ########0. CUDA must be initialized before pinning. Otherwise cudaHostRegister is called through a
+        # separate CUDA runtime, and torch then reports the tensor as not pinned (is_pinned() is False).
+        # This is a no-op if CUDA is already initialized. Buffers are only ever made in the main process.
+        if not torch.cuda.is_initialized():
+            torch.cuda.init()
+
         ########1. Set the constants.
         self._shape = shape
         self._dtype = dtype
