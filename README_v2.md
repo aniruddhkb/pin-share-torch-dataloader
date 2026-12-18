@@ -1,3 +1,5 @@
+> Written by Claude Sonnet 5.5, human-verified by akb.
+
 # Reproducing the pinned-shared-memory dataloader experiments
 
 Instruction manual. It covers how to set up, build the dataset, and run the control vs. experiment comparison
@@ -6,7 +8,11 @@ The original write-up is [Reducing-CPU-bottlenecks-using-Pytorch-and-CUDA.pdf](R
 Reproducing means reproducing the *process*, not identical numbers: the hardware, dataset and torch version differ from the original runs.
 
 Status of this checkout (2026-12-18): setup, dataset build and the pinned-buffer smoke test were run and pass.
-`ctrl.py` / `expt.py` and the nsys traces have **not** been run end to end here yet.
+`ctrl.py` and `expt.py` each ran to completion (100 epochs, exit code 0) on an RTX 5080 with MobileNetV3-L, batch 64, 4 workers,
+the Places365 cache, and no profiler. The only edits were the cache path (no `/dsets` here) and those constants; `async_load/`
+was unmodified. Steady-state throughput: about 14,950 samples/s for `ctrl.py` and 38,200 for `expt.py` (2.6x). Epoch 0 is slower
+because it includes `torch.compile` (55 s for the control). Not apples-to-apples with the report (different GPU, CPU, dataset),
+but the direction matches. The nsys and `torch.profiler` runs have **not** been done here yet.
 
 ---
 
@@ -177,8 +183,28 @@ and their batch size / worker counts differ. Set the same model, batch size and 
 `TORCH_PROFILE_WORKERS=True`); the report's figure used 12 workers, the file says 4. Also, `ctrl.py` builds the dataset and the
 model twice (duplicated lines); harmless but wasteful.
 
-Hints left in the original source comments (a sweep schedule that was never written down; the mapping of values to batch
-sizes is a guess):
+### Settings recovered from the 32 original traces
+
+Each report records how many batches were captured (`cudaGraphLaunch` count = `RECORD_BATCHES` + 1) and how many processes
+emitted NVTX events (main + workers; this matches the report's "12 workers" for batch 16 and the source comment "9 or below
+at 1024"). So `RECORD_BATCHES` and `DLOADER_NUM_WRKRS` can be read off the originals:
+
+| Batch | MobileNetV3-L ctrl: workers / RECORD | MobileNetV3-L expt | EffNet-B2 ctrl | EffNet-B2 expt |
+|---:|---|---|---|---|
+| 8 | 12 / 300 | 12 / 300 | 12 / 300 | 12 / 300 |
+| 16 | 12 / 300 | 12 / 300 | 12 / 300 | 12 / 300 |
+| 32 | 12 / 300 | 12 / 300 | 12 / 300 | 12 / 300 |
+| 64 | 12 / 150 | 12 / 150 | 12 / 300 | 12 / 300 |
+| 128 | 12 / 150 | 12 / 150 | 12 / 300 | 12 / 150 |
+| 256 | 12 / 75 | 12 / 75 | 12 / 300 | 12 / 75 |
+| 512 | 12 / 75 | 12 / 75 | 9 / 75 | 9 / 75 |
+| 1024 | 9 / 50 | 9 / 50 | 6 / 50 | 9 / 50 |
+
+(The count is inferred from the traces; a worker that stayed idle for the whole window would be missed, but the numbers agree
+with the report and the source comments.) Not recoverable from the traces: `WAIT_BATCHES`, `WARMUP_BATCHES`, `N_REPEATS`.
+
+Hints left in the original source comments (a sweep schedule that was never written down; the `RECORD_BATCHES` comment lines up
+with the recovered values above for MobileNetV3-L, 300/300/300/150/(150)/75/(75)/50):
 
 - `WAIT_BATCHES  # 13000, 7000, 3200, 1650, 900, 450, 450, 250` (eight values, likely batch 8 up to 1024)
 - `RECORD_BATCHES  # 300, 300, 300, 150, 75, 75, 50`
@@ -207,16 +233,28 @@ Set `PROFILER_ACTIVE = True`, `PROFILER_MODE = "nsys"`, `TORCH_PROFILE_WORKERS =
 
 ```bash
 nsys profile -s none --cpuctxsw none --cuda-event-trace=false --trace cuda,nvtx \
-  --cuda-graph-trace=node --pytorch=autograd-nvtx \
+  --pytorch=autograd-nvtx \
   --capture-range=cudaProfilerApi --capture-range-end=stop-shutdown \
   -w true --force-overwrite true -x true \
   -o expt64 .venv/bin/python expt.py
 ```
 
-(This is the original `ens.sh`; the old script took the python file and the output name as `$1` and `$2`.) Flag rationale:
-CUDA and NVTX tracing only, no CPU sampling or context-switch tracing, because those need root and cloud containers do not give
-it; node-level CUDA-graph tracing so the kernels inside the compiled graph are visible (the report's Figure 1 shows the
-graph-level and node-level views); the capture range is driven by the script's `cudaProfilerStart/Stop`; `-x true` exits when capture stops.
+This is the original `ens.sh` **minus `--cuda-graph-trace=node`** (the old script took the python file and the output name as
+`$1` and `$2`). Why the flag is dropped: `ens.sh` has it, but the 32 final reports are *graph-level* traces. Each has one
+CUDA-graph execution row per captured batch (`CUPTI_ACTIVITY_KIND_GRAPH_TRACE`, no graph-node events) and only 3 small stand-alone
+kernels per batch (the accuracy-metric updates), whereas a node-level capture lists 127-137 kernels per graph launch, one per
+graph node (checked on a capture made here and on `LOCAL_COMPILE_NODELEVELTRACE`). So `ens.sh` was edited after the final
+captures, or not used for them. Add `--cuda-graph-trace=node` only if you want the per-kernel view inside the compiled graph (the third trace
+of the report's Figure 1). Other flag rationale: CUDA and NVTX tracing only, no CPU sampling or context-switch tracing, because
+those need root and cloud containers do not give it; the capture range is driven by the script's `cudaProfilerStart/Stop`; `-x true` exits when capture stops.
+
+**NVTX annotations.** The mainline code adds none of its own. `_prflrs.py` has an NVTX helper (`record_function` ->
+`nvtx.range_push/pop`), but nothing in `ctrl.py`, `expt.py` or `async_load/` calls it. Every NVTX range in the traces, original
+and new, comes from `--pytorch=autograd-nvtx`: `aten::*` ops, `TorchDynamo Cache Lookup`, `Torch-Compiled Region`, and for the
+control `enumerate(DataLoader)..._MultiProcessingDataLoaderIter.__next__`. Without that flag the traces have no NVTX at all. The
+new traces also carry a few torch-2.9 compile annotations (`Pregraph bytecode`, `AOTDispatcher Runtime Wrapper Prologue`,
+`Call CompiledFxGraph ...`) that the 2.8-era originals lack. The `pt_data_worker` / worker rows in the report's figures are the
+loader worker processes, which nsys follows automatically.
 
 Naming convention of the original reports: `ctrl<batch>.nsys-rep` / `expt<batch>.nsys-rep`, in one folder per model.
 The report's nsys configuration was "low-overhead" tracing; CPU-side Python activity is deliberately left to `torch.profiler`.
@@ -239,8 +277,9 @@ If you still have `old/`, this is what is in it and what to take from it:
   `FINALTESTS/init.sh` and `old/latest_scrips/` are the Runpod setup scripts (they contain a personal email in `git config` lines).
 - `old/findings/final_nsys/nsreps/` holds the **original traces**: `mobilenet_v3_large/` and `efficientnet_b2/`, each with
   `ctrl{8..1024}` and `expt{8..1024}` (32 reports), all captured on an RTX 4090, AMD EPYC 7542, in the Runpod container.
-  Also `LOCAL_COMPILE`, `LOCAL_NOCOMPILE`, `LOCAL_COMPILE_NODELEVELTRACE`, from the RTX 3060 / Ryzen 5 5600X desktop
-  (which script and settings made them is not recorded).
+  Also `LOCAL_COMPILE` (graph-level), `LOCAL_COMPILE_NODELEVELTRACE` (node-level) and `LOCAL_NOCOMPILE` (no graph launches,
+  tens of thousands of individual kernels), from the RTX 3060 / Ryzen 5 5600X desktop: 200 captured batches and 6 workers each
+  (which script and model is not recorded). They are the three traces of the report's Figure 1.
   Their metadata (GPU, host, counts) can be read with `nsys export --type sqlite -o x.sqlite file.nsys-rep`; the run
   settings (workers, batch window) are **not** stored in them.
 - `old/30_*` to `old/36_*`: loader prototypes, correctness checks (checksums), no-model and with-model throughput CSVs.
@@ -254,9 +293,10 @@ If you still have `old/`, this is what is in it and what to take from it:
 
 Known unknowns (not recoverable from the repo):
 
-- Worker count, `N_REPEATS`, `WAIT/WARMUP/RECORD` for each of the 32 traces, and the exact dataset preprocessing constants
-  (resize method, normalization values).
-- Which GPU/CPU produced the `LOCAL_*` traces beyond the metadata inside them, and whether page caches were dropped between runs.
+- `N_REPEATS` and `WAIT_BATCHES` / `WARMUP_BATCHES` for the 32 traces (workers and `RECORD_BATCHES` are recovered, section 5),
+  and the exact dataset preprocessing constants (resize method, normalization values).
+- Which script and model produced each `LOCAL_*` trace, and whether page caches were dropped between runs.
+- The exact `nsys` command for the 32 final reports (they are graph-level, unlike the current `ens.sh`).
 - No sweep script exists; the 8-to-1024 sweep was manual.
 
 Code behaviours to know about:
