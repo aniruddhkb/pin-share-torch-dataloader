@@ -28,7 +28,22 @@ _DEFAULT_RNG_SEED = 20230829
 
 
 class ThreadedTvioDataset(data.IterableDataset):
-    """Wraps a map-style VisionDataset to be iterable -- and multithreaded in the fetch from storage."""
+    """Wraps a map-style VisionDataset to be iterable -- and multithreaded in the fetch from storage.
+
+    Same index handling as IterWrapDataset, but the files are read by a thread pool as raw bytes
+    (see shadow_dsets) and only then decoded and transformed.
+
+    Args:
+        base_dset: A map-style VisionDataset whose samples are (PIL image, int).
+        n_workers: Number of worker processes the indices are dealt across, batch by batch.
+        batch_size: Samples per batch. The last incomplete batch of an epoch is dropped.
+        n_td_fetchers: Number of threads in the fetch pool.
+        n_td_samples_prefetch: Samples per fetch job.
+        shuffle: Reshuffle the indices every epoch.
+        rng_seed: Seed for the shuffling.
+        image_decode_mode: How torchvision decodes the images, e.g. ImageReadMode.RGB.
+
+    """
 
     def __init__(
         self,

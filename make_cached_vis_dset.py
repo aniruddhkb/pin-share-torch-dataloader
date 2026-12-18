@@ -13,6 +13,7 @@ applied once and written to disk, so that the dataloader later does no JPEG deco
     6. Write the tensor to the cache (see async_load/decoded_to_file/cached_vis_dset.py for the format).
 
 Output: 36,500 samples of shape (3, 224, 224), float16, with labels 0-364 -- about 11 GB.
+ctrl.py and expt.py read this cache (see _CACHE_DIR in those files); keep the two paths in step.
 
 Usage:
     python make_cached_vis_dset.py                     # full set

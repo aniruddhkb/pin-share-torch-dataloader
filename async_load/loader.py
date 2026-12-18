@@ -1,10 +1,17 @@
-"""A dataloader that directly places the batch on the device.
+"""CudaDataLoader: a dataloader that places each batch directly on the GPU, via pinned-shared memory.
 
-This is the main entry point for users.
+This is the main entry point for users. See README_v2.md and the report for the design.
 
-Note: After the post_fetch_transform, all components are expected to either be tensors or ints.
-The default int type is taken to be int64.
+Data flow, per batch: worker processes write samples straight into a pinned-shared host buffer
+(one per worker); a background thread in the main process copies that buffer to a rotating set of
+GPU buffers on a separate CUDA stream; the training/inference loop reads the GPU buffer, on the
+compute stream, through a context manager (see CudaDataLoader.__next__).
 
+Sample format: each sample of the base dataset must be a tensor or an int, or a tuple/list of those
+(for example (image_tensor, label_int)). Ints become int64 scalars in the batch. All samples must
+have the same shapes and dtypes, because the buffers are allocated once from the first sample.
+
+Requires the 'spawn' multiprocessing start method and a CUDA GPU.
 """
 
 from __future__ import annotations
@@ -17,6 +24,10 @@ from .file2mem.threaded_tvio_dset import ThreadedTvioDataset
 from .utils._prflrs import get_profiler
 from .utils._safewait import safewait
 
+# NOTE: this only builds a message; it is not raised or printed. The start method is not enforced here,
+# because worker processes re-import this module (under 'spawn') before any start method is set in them.
+# Call torch.multiprocessing.set_start_method("spawn") yourself, before creating the loader (ctrl.py and
+# expt.py do this under `if __name__ == "__main__"`).
 if mp.get_start_method(allow_none=True) != "spawn":
     msg = f"Multiprocessing start method is not correctly set.\
         Expected 'spawn', got '{mp.get_start_method(allow_none=True)}'."
@@ -65,10 +76,20 @@ class _WorkerArgs(TypedDict):
 
 
 class CudaDataLoader:
-    """DataLoader that directly sends to CUDA.
+    """DataLoader that directly sends batches to CUDA.
 
-    This class is a wrapper around the ThreadedFetchDataset and H2DManager classes.
-    DOES NOT FOLLOW PYTORCH DATALOADER SEMANTICS COMPLETELY.
+    A map-style base dataset is wrapped in an IterWrapDataset, which splits the indices across workers.
+    Worker processes are started in the constructor and run until the loader is deleted. The H2D copies
+    are done by H2DManager's background thread.
+
+    DOES NOT FOLLOW PYTORCH DATALOADER SEMANTICS COMPLETELY:
+    - Iterating yields a CuBufReadCtx context manager, not a batch. Use `with ctx:` and read `ctx.buffers`
+      (one GPU tensor per sample component) inside it. The buffer is only valid inside the context.
+    - __iter__ must be called at the start of every epoch (a plain `for` loop does this).
+    - The last, incomplete batch of an epoch is dropped, as with drop_last=True.
+    - len() is the number of full batches per epoch.
+    - Only map-style datasets are supported. Passing an IterableDataset (including ThreadedTvioDataset)
+      raises NotImplementedError in __init__.
     """
 
     def __init__(  # noqa: PLR0913
@@ -88,7 +109,26 @@ class CudaDataLoader:
         profile_warmup: int = 0,
         profile_record: int = 0,
     ) -> None:
-        """Initialize the CudaDataLoader."""
+        """Initialize the CudaDataLoader and start the worker processes.
+
+        Args:
+            base_dset: A map-style Dataset (needs __len__ and __getitem__). IterableDatasets are not
+                supported yet and raise NotImplementedError.
+            batch_size: Samples per batch.
+            n_wrkrs: Number of worker processes. Each owns one pinned-shared host batch.
+            shuffle: Shuffle the indices every epoch.
+            n_cubufs: Number of GPU buffers the H2D thread rotates through. 2 lets one be copied
+                while the other is being computed on.
+            torch_num_threads: torch.set_num_threads() inside each worker.
+            cu_stream: The stream your compute runs on. Defaults to torch.cuda.current_stream() at construction.
+                The H2D copies use a separate, internally created stream and sync with this one.
+            rng_seed: Seed for the shuffling.
+            profile_trace: Trace the worker processes with torch.profiler (CPU only). Off by default.
+            profile_trace_path: Output directory for those traces.
+            profile_wait, profile_warmup, profile_record: The torch.profiler schedule, counted in batches
+                per worker (a worker advances it once per batch it writes), not in total batches.
+
+        """
         # Arg validation and setting.
         dset = self._get_check_wrapped_dset(
             base_dset,
@@ -136,8 +176,11 @@ class CudaDataLoader:
             )
             self._len: int = to_return.n_batches
             return to_return
-        self._len = int(float("inf"))
-        return dset
+        msg = (
+            f"CudaDataLoader does not support IterableDataset base datasets yet (got {type(dset).__name__}). "
+            "Pass a map-style dataset, i.e. one with __len__ and __getitem__."
+        )
+        raise NotImplementedError(msg)
 
     def __len__(self) -> int:
         """Return the length of the dataset."""
@@ -280,7 +323,7 @@ class CudaDataLoader:
         """Get the next batch context.
 
         Returns:
-            CudaBatchReadCtx: The next batch context.
+            CuBufReadCtx: The next batch context.
 
             Wrap all code that requires the current value of the batch to be maintained,
             in this context. This will ensure that the relevant CUDA and mp events are

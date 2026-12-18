@@ -9,13 +9,19 @@ Pinned memory is significantly faster for host-to-device (H2D, CPU->GPU) transfe
 Chiefly, host non-blocking and device non-blocking transfers cannot occur without
 the host memory being pinned beforehand.
 
-In the Pytorch dataloader as of v2.4, the dataloader workers (child processes) write to paged memory.
-Then, a background thread in the main process reads from that paged memory and copies it to pinned memory.
-This is a two-step process, and one of those steps involves the main process.
+In the stock Pytorch dataloader (as analysed in the report, torch 2.8), the dataloader workers
+(child processes) write to paged memory. Then, a background thread in the main process reads from that
+paged memory and copies it to pinned memory. This is a two-step process, and one of those steps involves
+the main process.
 
-Note also that we are still in Pytorch 2.4 / Python 3.12 , and the no-GIL implementation of Python
-is still very experimental. Many features of Pytorch (such as torch.compile) are not yet supported
-in this mode.
+REQUIREMENTS
+
+- The CUDA Runtime bindings from the `cuda-bindings` package (module `cuda.bindings.runtime`). Match its
+  CUDA major.minor version to the CUDA version of your torch build (see libraries_needed.txt).
+- CUDA must be initialized before pinning. PinshBuffer.__init__ calls torch.cuda.init() if needed;
+  otherwise torch reports the registered memory as not pinned.
+- Buffers are created in the main process; workers receive them (as shared tensors).
+- The GIL-free ('no-GIL') CPython build has not been considered or tested.
 
 Further, memory copies from host RAM to host RAM are not zero-cost for the host.
 There is a significant processing overhead for this, which is surprising given that H2D-async
@@ -37,7 +43,7 @@ The naive solution is to launch an instance of the CUDA Runtime in every worker.
 This would quickly cause the host to run out of RAM, because each instance of the
 CUDA runtime takes up 2GB of memory. With, say, 8 workers, you're already 16GB in the red.
 
-Broadly, CUDA (as of Runtime API 6.11) provides two mechanisms for registering host memory as pinned:
+Broadly, the CUDA Runtime API provides two mechanisms for registering host memory as pinned:
 
 1. cudaHostAlloc -- the CUDA runtime takes unused memory, and returns this new, empty block to the program.
 It can be thought of as a C-style malloc, but for CUDA host pinned memory.
@@ -77,7 +83,13 @@ _SUPPRESS_CUDARETVALERROR = False
 
 
 def disable_cudart_error() -> None:
-    """Suppress the CudartRetvalError exception."""
+    """Suppress the CudartRetvalError exception.
+
+    async_load.loader calls this on import. One reason: PinshBuffer.__del__ can run twice at interpreter
+    exit (once through atexit, once through garbage collection), and the second cudaHostUnregister fails
+    with cudaErrorHostMemoryNotRegistered (error 713), which is harmless. If you use PinshBuffer without
+    importing async_load.loader, that error is printed at exit.
+    """
     global _SUPPRESS_CUDARETVALERROR  # noqa: PLW0603
     _SUPPRESS_CUDARETVALERROR = True
 
@@ -94,7 +106,7 @@ if TYPE_CHECKING:
 
 _MAX_PINSHM_TENS_BYTES = 1 << 30
 _PERTENS_PINSIZE_MSG = "Pinned shared memory {} is larger than the maximum allowed size of {}.\
-    This is likely to cause a CUDA error. You can try increasing _MAX_PERTENS_PINSIZE,\
+    This is likely to cause a CUDA error. You can try increasing _MAX_PINSHM_TENS_BYTES,\
     but this does not guarantee success. The final limit is enforced by CUDA and the OS."
 
 

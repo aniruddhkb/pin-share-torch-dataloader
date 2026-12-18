@@ -50,6 +50,9 @@ class DMS:
     The DMS class uses a separate thread to check the parent process ID
     every second. If the parent process ID changes, then the exception is raised.
 
+    Mechanism: the watcher thread sends SIGUSR2 to this process when the parent changes, and the SIGUSR2 handler
+    (installed here) raises DMSError in the main thread. So do not use SIGUSR2 for anything else in the process.
+
     The separate thread is used to avoid blocking the main process. That said, one must be careful
     to avoid deleting that thread, especially if you are managing other threads in the child process.
     """

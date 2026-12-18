@@ -18,17 +18,25 @@ The cache has the following structure:
 <cache_dir>/
     meta.csv
     tensors/
-        0.pt
-        1.pt
-        2.pt
+        0.bin
+        1.bin
+        2.bin
         ...
+
+Each tensors/<idx>.bin file holds the raw bytes of one tensor (contiguous, native byte order, no header).
+The dtype and shape needed to read it come from meta.csv.
 
 The meta.csv file has the following columns:
 
 idx:int = The index of the tensor in the cache.
-dtype:str = The data type of the tensor. For now, must be one of ["fp16","fp32"]
+dtype:str = The data type of the tensor, as the torch dtype name. One of the keys of STR_TO_DTYPE:
+    "float16", "float32", "float64", "uint8".
 shape:str = The shape of the tensor. The expected format is d1-d2-...-dn with no spaces.
 label:int = The label of the tensor. This is the label from the original dataset.
+
+Build a cache with CachedVisionDataset.make_cached_dset() (see make_cached_vis_dset.py at the repo root),
+then open it with CachedVisionDataset(cache_dir). Samples are returned as (tensor, label), where the tensor
+is backed by a read-only NumPy buffer.
 
 """
 
@@ -62,7 +70,7 @@ class CachedVisionDataset(VisionDataset):
             idx: The index of the tensor in the cache.
 
         Returns:
-            A dictionary containing the metadata for the tensor.
+            A tuple of strings (idx, dtype, shape, label): one row of meta.csv.
 
         """
         tensor, label = orig_dset[idx]
@@ -100,8 +108,11 @@ class CachedVisionDataset(VisionDataset):
             orig_dset: The original VisionDataset to cache.
             cache_dir: The directory where the tensors will be cached.
 
-        Returns:
-            A CachedVisionDataset with the tensors cached in the specified directory.
+        Raises:
+            FileExistsError: If cache_dir/tensors already exists (existing caches are never overwritten).
+
+        Writes meta.csv and tensors/<idx>.bin under cache_dir and returns None. Open the result with
+        CachedVisionDataset(cache_dir).
 
         """
         os.makedirs(os.path.join(cache_dir, "tensors"), exist_ok=False)

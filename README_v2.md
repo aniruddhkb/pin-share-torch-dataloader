@@ -326,6 +326,8 @@ Code behaviours to know about:
 - `loader.py` calls `disable_cudart_error()` on import, which suppresses `CudartRetvalError`. Using `PinshBuffer` *without*
   importing `async_load.loader` shows a harmless `cudaErrorHostMemoryNotRegistered` (713) message at interpreter exit, because
   `PinshBuffer.__del__` runs twice (once via `atexit`, once via garbage collection).
+- `CudaDataLoader` only works with map-style datasets: passing any `IterableDataset` (including `ThreadedTvioDataset`) raises
+  `NotImplementedError` in `__init__`. Earlier it failed with an obscure `OverflowError` from `int(float("inf"))`.
 - Per-buffer pinned size is capped by `_MAX_PINSHM_TENS_BYTES` (1 GiB) in `_pin_shr_mem.py`; larger buffers are split into chunks
   automatically. The real limit is enforced by CUDA and the OS.
 - The report tested one GPU and inference only. Training and other tasks are listed there as future work.

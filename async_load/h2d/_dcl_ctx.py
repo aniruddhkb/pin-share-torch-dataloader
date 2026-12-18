@@ -65,7 +65,7 @@ class PinshDcl:
 
     @classmethod
     def fromscratch(cls, shapes: Sequence[tuple[int, ...]], dtypes: Sequence[torch.dtype]) -> Self:
-        """Create a MultiPinshDcl object from scratch."""
+        """Create a PinshDcl (one pinned-shared host batch, all components) from scratch."""
         pinsh_bufs = tuple(PinshBuffer(shape, dtype) for shape, dtype in zip(shapes, dtypes))
         mpv_read_done = mp.Event()
         mpv_write_done = mp.Event()
@@ -100,7 +100,7 @@ class CuBufDcl:
         compute_stream: _CudaStreamBase,
         transfer_stream: _CudaStreamBase,
     ) -> Self:
-        """Create a MultiCuTensDcl object from scratch."""
+        """Create a CuBufDcl (one GPU batch, all components) from scratch."""
         tensors = tuple(
             torch.empty(shape, dtype=dtype, device="cuda") for shape, dtype in zip(shapes, dtypes)
         )
@@ -126,7 +126,7 @@ class CuBufDcl:
 
 
 class PinshReadCtx(contextlib.AbstractContextManager):
-    """A context manager for reading from a PinnedSharedBuffer."""
+    """A context manager for reading from a PinshBuffer (used by the H2D thread)."""
 
     def __init__(self, dcl: PinshDcl) -> None:
         self.dcl = dcl
@@ -152,7 +152,7 @@ class PinshReadCtx(contextlib.AbstractContextManager):
 
 
 class PinshWriteCtx(contextlib.AbstractContextManager):
-    """A context manager for writing to a PinnedSharedBuffer."""
+    """A context manager for writing to a PinshBuffer (used by a worker process)."""
 
     def __init__(self, dcl: PinshDcl) -> None:
         self.dcl = dcl
@@ -179,7 +179,7 @@ class PinshWriteCtx(contextlib.AbstractContextManager):
 
 
 class CuBufReadCtx(contextlib.AbstractContextManager):
-    """A context manager for reading from a CUDA Tensor."""
+    """A context manager for reading from a GPU batch (used by the compute loop)."""
 
     def __init__(self, dcl: CuBufDcl, *, host_sync_on_exit: bool = False) -> None:
         self.dcl = dcl
@@ -214,7 +214,7 @@ class CuBufReadCtx(contextlib.AbstractContextManager):
 
 
 class CuBufWriteCtx(contextlib.AbstractContextManager):
-    """A context manager for writing to a CUDA Tensor."""
+    """A context manager for writing to a GPU batch (used by the H2D thread)."""
 
     def __init__(self, dcl: CuBufDcl, *, host_sync_on_exit: bool = False) -> None:
         self.dcl = dcl

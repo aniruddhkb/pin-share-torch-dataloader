@@ -17,6 +17,17 @@ class IterWrapDataset(data.IterableDataset):
     Also handles the randomization and sampling of the dataset.
     This is a very basic implementation that merely supports
     shuffled indices.
+
+    Args:
+        base_dset: A map-style dataset (needs __len__ and __getitem__).
+        n_workers: Number of worker processes the indices are dealt across, batch by batch.
+        batch_size: Samples per batch. The last incomplete batch of an epoch is dropped.
+        shuffle: Reshuffle the indices every epoch (the seed advances by one each epoch).
+        rng_seed: Seed for the shuffling.
+
+    Call set_worker_info(worker_id) in each worker before iterating. `n_batches` is the number of
+    full batches per epoch, and `sample` is the first sample of the base dataset (used to find
+    the batch shapes and dtypes).
     """
 
     def __init__(

@@ -18,7 +18,8 @@ but tracks the python side well.
 
 USAGE:
 
-See "proftest.py" for a usage example. This mimics the API of torch.profiler.profile.
+See ctrl.py and expt.py for usage: `with get_profiler(...) as prof:` and then `prof.nextstep()` once per batch.
+This mimics the API of torch.profiler.profile.
 However, it is NOT a drop-in replacement, primarily to avoid name collisions.
 
 INTERNALS:
@@ -38,7 +39,7 @@ In both cases, the interface needs to be followed verbatim.
 
 AbstractProfiler:
 - __init__ : Initialize the profiler.
-- nextstep : Call this method at the end of the part to be profiled.
+- nextstep : Call this once per iteration (batch) of the profiled loop. It advances the profiler's schedule.
 - record_function : The context manager to record a function.
 
 _AbstractRecordFunctionContext:
@@ -128,7 +129,7 @@ class AbstractProfiler(AbstractContextManager):
     @property
     @abstractmethod
     def nextstep(self) -> Any:  # noqa: ANN401
-        """Call this method at the beginning of the part to be profiled."""
+        """Call this once per iteration (batch) of the profiled loop. It advances the profiler's schedule."""
 
     @property
     @abstractmethod
@@ -156,11 +157,11 @@ class DummyProfiler(AbstractProfiler):
         return _DummyRecordFunctionContext
 
     def _step(self) -> None:
-        """Call this method at the beginning of the part to be profiled."""
+        """Call this once per iteration (batch) of the profiled loop. It advances the profiler's schedule."""
 
     @property
     def nextstep(self) -> Callable[[], None]:
-        """Call this method at the beginning of the part to be profiled."""
+        """Call this once per iteration (batch) of the profiled loop. It advances the profiler's schedule."""
         return self._step
 
     def __enter__(self) -> Self:
@@ -174,9 +175,14 @@ class DummyProfiler(AbstractProfiler):
 class NsightSystemsProfiler(AbstractProfiler):
     """To profile with the CLI tool Nsight Systems.
 
-    Run the python script run command through nsys. A script is provided in nspy_*.sh .
-    You will need nsys installed on your system. Apart from the whole CUDA toolkit, of course.
-    This class just starts and stops the profiler, and adds nvtx ranges.
+    Run the python command through `nsys profile --capture-range=cudaProfilerApi`; ens.sh in the repo root
+    does this. You will need nsys installed on your system, along with the CUDA toolkit.
+
+    This class starts the capture (cudaProfilerStart) after wait_steps + warmup_steps calls to nextstep(),
+    and stops it (cudaProfilerStop) capture_steps calls later.
+
+    NVTX: the NVTX ranges in the resulting trace come from nsys's `--pytorch=autograd-nvtx` flag, not from
+    this class. record_function can push custom NVTX ranges, but nothing in this repo uses it yet.
     """
 
     def __init__(
@@ -203,7 +209,7 @@ class NsightSystemsProfiler(AbstractProfiler):
         return self._step
 
     def _step(self) -> None:
-        """Call this method at the beginning of the part to be profiled."""
+        """Call this once per iteration (batch) of the profiled loop. It advances the profiler's schedule."""
         self.currstep += 1
         if not self.started and self.currstep >= self.wait_steps + self.warmup_steps:
             print("akb: Starting Nsight Systems profiler.")
@@ -303,7 +309,7 @@ class TorchProfiler(AbstractProfiler, profile):
 
     @property
     def nextstep(self) -> Callable[[], None]:
-        """Call this method at the beginning of the part to be profiled."""
+        """Call this once per iteration (batch) of the profiled loop. It advances the profiler's schedule."""
         if self._currstep >= self._max_total_steps:
             self.__exit__(None, None, None)
         self._currstep += 1
@@ -342,7 +348,18 @@ def get_profiler(  # noqa: PLR0913
     *,
     bypassed: bool,
 ) -> DummyProfiler | TorchProfiler | NsightSystemsProfiler:
-    """Get the appropriate profiler object."""
+    """Get the appropriate profiler object.
+
+    Args:
+        mode: "torch" (torch.profiler, CPU + CUDA), "torch_no_cuda" (torch.profiler, CPU only),
+            or "nsys" (Nsight Systems capture window; run under `nsys`, see ens.sh).
+        wait_steps: Calls to nextstep() before warm-up starts.
+        warmup_steps: Warm-up calls to nextstep(), not recorded.
+        capture_steps: Calls to nextstep() that are recorded.
+        log_dir: Output directory (torch modes only; ignored for "nsys").
+        bypassed: If True, return a DummyProfiler that does nothing, whatever the mode.
+
+    """
     if bypassed:
         return DummyProfiler(wait_steps, warmup_steps, capture_steps, log_dir)
     if mode == "torch":

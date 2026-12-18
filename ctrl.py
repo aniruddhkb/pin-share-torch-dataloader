@@ -1,4 +1,9 @@
-"""Testing inference."""
+"""Control: inference throughput with the stock torch DataLoader (pin_memory=True, persistent workers).
+
+The counterpart of expt.py, which uses CudaDataLoader. Both read the cached dataset built by
+make_cached_vis_dset.py and run the same compiled model; keep their configuration block identical.
+Run `python ctrl.py` directly, or through ens.sh for an Nsight Systems trace. See README_v2.md.
+"""
 
 from torch.nn import Module
 from torchvision import models  # type: ignore
@@ -11,7 +16,7 @@ def get_model() -> Module:
     # return models.efficientnet_b2(weights=models.EfficientNet_B2_Weights.IMAGENET1K_V1)
 
 
-# Profiling config
+# Profiling config. Keep this block identical in ctrl.py and expt.py (see README_v2.md, section 5).
 COMPILER_ACTIVE = True
 BATCH_SIZE = 1024
 DLOADER_NUM_WRKRS = 6  # 9 or below at 1024, possibly at 512.

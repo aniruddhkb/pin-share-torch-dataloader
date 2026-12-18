@@ -1,3 +1,5 @@
+"""Per-channel mean and standard deviation of an image dataset, for choosing normalization constants."""
+
 import torch
 from torch.utils.data import Dataset
 from tqdm import tqdm

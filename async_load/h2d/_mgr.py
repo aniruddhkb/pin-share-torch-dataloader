@@ -40,6 +40,7 @@ class H2DWrkrView:
         self.pinsh_dcl = pinsh_sync_dcl
 
     def pinsh_write_ctx(self) -> _dcl_ctx.PinshWriteCtx:
+        """Context manager for the worker to write one batch into its pinned-shared buffers."""
         return _dcl_ctx.PinshWriteCtx(self.pinsh_dcl)
 
     def _pinsh_read_ctx(self) -> _dcl_ctx.PinshReadCtx:
@@ -53,7 +54,12 @@ class H2DWrkrView:
 
 
 class H2DManager:
-    """Manage H2D transfers equivalent to a single component tensor."""
+    """Manage the H2D transfers from the workers' pinned-shared host batches to rotating GPU batches.
+
+    Holds one PinshDcl per worker and n_cuda_batches CuBufDcl, each covering every component of a sample
+    (for example X and y). A background thread copies host batches to GPU batches, in rotation, on a
+    dedicated CUDA stream.
+    """
 
     def __init__(
         self,
@@ -119,6 +125,7 @@ class H2DManager:
         return _dcl_ctx.CuBufWriteCtx(to_return_dcls, host_sync_on_exit=host_sync_on_exit)
 
     def next_cubuf_read_ctx(self, *, host_sync_on_exit: bool = False) -> _dcl_ctx.CuBufReadCtx:
+        """Get the read context of the next GPU batch, in rotation. Use it as `with ctx:`."""
         self._i_cu_read += 1
         to_return_idx = self._i_cu_read % self._n_cuda_batches
         to_return_dcls = self._cutens_dcl_tup[to_return_idx]
@@ -143,10 +150,10 @@ class H2DManager:
                             pinsh_buf.copyto(cutens_buf, non_blocking=True)
 
     def get_wrkr_view(self, idx: int) -> H2DWrkrView:
-        """Get the worker view for the SingleH2D context manager.
+        """Get the view of the idx-th pinned-shared host batch, to pass to worker number idx.
 
         Returns:
-            WrkrView: The worker view.
+            H2DWrkrView: The worker view.
 
         """
         return H2DWrkrView(self._pinsh_dcl_tup[idx])
