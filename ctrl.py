@@ -13,23 +13,22 @@ def get_model() -> Module:
 
 # Profiling config
 COMPILER_ACTIVE = True
-BATCH_SIZE = 16
-DLOADER_NUM_WRKRS = 4  # 9 or below at 1024, possibly at 512.
-N_REPEATS = 2  # 4 at 512, 1024 bs, 2 below.
+BATCH_SIZE = 1024
+DLOADER_NUM_WRKRS = 6  # 9 or below at 1024, possibly at 512.
+N_REPEATS = 4  # 4 at 512, 1024 bs, 2 below.
 
 PROFILER_ACTIVE = True
-TORCH_PROFILE_WORKERS = True
+TORCH_PROFILE_WORKERS = False
 
-PROFILER_MODE = "torch"
-WAIT_BATCHES = 1  # 13000, 7000, 3200, 1650, 900, 450, 450, 250
-WARMUP_BATCHES = 1
-RECORD_BATCHES = 200  # 300, 300, 300, 150, 75, 75, 50
+PROFILER_MODE = "nsys"
+WAIT_BATCHES = 250  # 13000, 7000, 3200, 1650, 900, 450, 450, 250
+WARMUP_BATCHES = 100
+RECORD_BATCHES = 50  # 300, 300, 300, 150, 75, 75, 50
 
 TORCH_PROFILER_OUT_DIR = (
     f"./torch_profiler/ctrl_bs{BATCH_SIZE}_ca{COMPILER_ACTIVE}_dnw{DLOADER_NUM_WRKRS}_withworkers"
 )
 
-# Dataset config
 # ------------------------------------------------------------
 
 
@@ -40,6 +39,7 @@ if __name__ == "__main__":
     set_start_method("spawn", force=True)  # type: ignore
 
 
+import os  # noqa: E402
 import time  # noqa: E402
 import warnings  # noqa: E402
 
@@ -64,6 +64,13 @@ _N_EPOCHS = 100
 _SPLIT = "validation"
 _DEVICE = torch.device("cuda")
 _IMG_SIZE_STR = f"{_IMG_SIZE}x{_IMG_SIZE}"
+# Cached dataset written by make_cached_vis_dset.py (Places365 val, 224x224 fp16), located relative to this file.
+_CACHE_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "data",
+    f"places365-{_IMG_SIZE_STR}_fp16",
+    _SPLIT,
+)
 _MODEL_DTYPE = torch.float16
 
 
@@ -88,8 +95,7 @@ if TORCH_PROFILE_WORKERS and __name__ != "__main__":
 
 def get_dloader() -> data.DataLoader:
     """Get the data loaders for training and validation."""
-    main_train_dset = CachedVisionDataset(cache_dir=f"/dsets/imagenet-1k-{_IMG_SIZE_STR}_fp16/{_SPLIT}/")
-    main_train_dset = CachedVisionDataset(cache_dir=f"/dsets/imagenet-1k-{_IMG_SIZE_STR}_fp16/{_SPLIT}/")
+    main_train_dset = CachedVisionDataset(cache_dir=_CACHE_DIR)
     train_dset = RepeatedDataset(main_train_dset, N_REPEATS)
     train_loader: data.DataLoader = data.DataLoader(
         train_dset,
@@ -124,18 +130,6 @@ def main() -> None:
             torch.no_grad(),
             torch.inference_mode(),
         ):
-            model = get_model()
-            model = model.eval()
-            model.to(dtype=_MODEL_DTYPE, device=_DEVICE)
-
-            model.compile(
-                fullgraph=True,
-                dynamic=False,
-                mode="max-autotune",
-                backend="inductor",
-                disable=not COMPILER_ACTIVE,
-            )
-
             model = get_model()
             model = model.eval()
             model.to(dtype=_MODEL_DTYPE, device=_DEVICE)

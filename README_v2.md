@@ -8,11 +8,17 @@ The original write-up is [Reducing-CPU-bottlenecks-using-Pytorch-and-CUDA.pdf](R
 Reproducing means reproducing the *process*, not identical numbers: the hardware, dataset and torch version differ from the original runs.
 
 Status of this checkout (2026-12-18): setup, dataset build and the pinned-buffer smoke test were run and pass.
-`ctrl.py` and `expt.py` each ran to completion (100 epochs, exit code 0) on an RTX 5080 with MobileNetV3-L, batch 64, 4 workers,
-the Places365 cache, and no profiler. The only edits were the cache path (no `/dsets` here) and those constants; `async_load/`
-was unmodified. Steady-state throughput: about 14,950 samples/s for `ctrl.py` and 38,200 for `expt.py` (2.6x). Epoch 0 is slower
-because it includes `torch.compile` (55 s for the control). Not apples-to-apples with the report (different GPU, CPU, dataset),
-but the direction matches. The nsys and `torch.profiler` runs have **not** been done here yet.
+`ctrl.py` and `expt.py` run from the repo as they are, reading the Places365 cache from `data/` (section 4), on an RTX 5080.
+Two runs were made, both with MobileNetV3-L, no code changes to `async_load/`, and the Places365 cache:
+- batch 64, 4 workers, no profiler, 100 epochs each to completion (exit code 0): about 14,950 samples/s for `ctrl.py` and 38,200
+  for `expt.py` (2.6x), after an epoch 0 that includes `torch.compile` (55 s for the control).
+- batch 1024, 6 workers, `N_REPEATS=4`, each for 200 s with their profilers enabled: about 18,200 (`ctrl.py`) and 58,750
+  (`expt.py`) samples/s (3.2x). At that time `ctrl.py` was still in `torch.profiler` mode and `expt.py` in nsys mode (both are in
+  nsys mode now); both capture windows opened and closed, and a `.pt.trace.json.gz` was written for the main process.
+
+Not apples-to-apples with the report (different GPU, CPU, dataset, worker count), but the direction matches. After the two scripts
+were aligned, `ctrl.py` was run once through the repo's `ens.sh` and finished a capture cleanly (exit code 0); the matching
+`expt.py` run was stopped early, so it is **not** verified in its final form. The sweep over batch sizes has **not** been run.
 
 ---
 
@@ -55,6 +61,7 @@ much smaller batch size, default loader plateaus around 6.5k img/s) rather than 
 | `async_load/decoded_to_file/cached_vis_dset.py` | `CachedVisionDataset`: the on-disk tensor cache format |
 | `async_load/utils/_prflrs.py` | One interface over nsys, `torch.profiler` and no profiling (`get_profiler`) |
 | `ctrl.py`, `expt.py` | The two benchmark scripts. All settings are constants at the top of each file |
+| `ens.sh` | `nsys profile` wrapper: `./ens.sh <script.py> <output name>` (section 7) |
 | `download.sh` | Fetches and extracts the Places365 validation set into `data/places365/` |
 | `make_cached_vis_dset.py` | Converts that set to the fp16 tensor cache |
 | `libraries_needed.txt` | Pinned requirements (installed into `.venv/`) |
@@ -148,13 +155,10 @@ the cache from `load_dataset("ILSVRC/imagenet-1k", split="validation")` with the
 
 ### Pointing the scripts at the cache
 
-`ctrl.py` (lines 91-92) and `expt.py` (line 71) hard-code `/dsets/imagenet-1k-224x224_fp16/validation/`. Either edit those
-`cache_dir=` strings, or symlink (misleading name, zero code edits):
-
-```bash
-sudo mkdir -p /dsets
-sudo ln -s "$PWD/data/places365-224x224_fp16" /dsets/imagenet-1k-224x224_fp16
-```
+Both scripts build the path in one constant, `_CACHE_DIR`, near the top of the file: `data/places365-224x224_fp16/validation/`
+next to the script, so it works from any working directory. The original hard-coded `/dsets/imagenet-1k-224x224_fp16/validation/`.
+To use another cache (for example a real ImageNet one), edit `_CACHE_DIR` in both files; it must point at a directory
+containing `meta.csv` and `tensors/`.
 
 ## 5. Configuring a run
 
@@ -177,11 +181,19 @@ How the nsys window works (`async_load/utils/_prflrs.py`): after `WAIT + WARMUP`
 and after `RECORD` more batches `cudaProfilerStop`. `nsys` waits for exactly that (`--capture-range=cudaProfilerApi`). Pick
 `WAIT` large enough that `torch.compile` autotuning and cache warm-up are over, so you capture steady state.
 
-**Fix before comparing:** as committed, `ctrl.py` has `mobilenet_v3_large` active and `expt.py` has `mobilenet_v3_small`,
-and their batch size / worker counts differ. Set the same model, batch size and worker count in both. The committed
-`ctrl.py` is the configuration used for the `torch.profiler` figures (MobileNetV3-L, batch 16, `PROFILER_MODE="torch"`,
-`TORCH_PROFILE_WORKERS=True`); the report's figure used 12 workers, the file says 4. Also, `ctrl.py` builds the dataset and the
-model twice (duplicated lines); harmless but wasteful.
+**Keep the two files consistent.** `ctrl.py` and `expt.py` now have an identical configuration block (everything from
+`get_model()` down to `TORCH_PROFILER_OUT_DIR`, except the run-name string in that last constant): MobileNetV3-Large, batch 1024,
+6 workers, `N_REPEATS=4`, `PROFILER_MODE="nsys"`, `WAIT/WARMUP/RECORD = 250/100/50`, no worker profiling. When you change a
+setting, change it in both files. To switch model, move the `return` line in `get_model()` (the same line in both).
+
+To produce the `torch.profiler` figures (report Figures 2b/2c: MobileNetV3-L, batch 16, 12 workers) instead, set in both files
+`PROFILER_MODE = "torch"`, `TORCH_PROFILE_WORKERS = True`, `BATCH_SIZE = 16`, `DLOADER_NUM_WRKRS = 12`, and a short window such
+as `WAIT=1`, `WARMUP=1`, `RECORD=200` (the values `ctrl.py` carried before it was aligned with `expt.py`). `ctrl.py` used to
+build the model and the dataset twice (duplicated lines); that is removed.
+
+Remaining differences are the loader itself: `ctrl.py` copies each batch to the GPU by hand and runs the whole body inside
+`torch.inference_mode()`, whereas `expt.py` takes ready GPU buffers from `CudaDataLoader` and enters `inference_mode()` only
+around the forward pass.
 
 ### Settings recovered from the 32 original traces
 
@@ -239,14 +251,23 @@ nsys profile -s none --cpuctxsw none --cuda-event-trace=false --trace cuda,nvtx 
   -o expt64 .venv/bin/python expt.py
 ```
 
-This is the original `ens.sh` **minus `--cuda-graph-trace=node`** (the old script took the python file and the output name as
-`$1` and `$2`). Why the flag is dropped: `ens.sh` has it, but the 32 final reports are *graph-level* traces. Each has one
-CUDA-graph execution row per captured batch (`CUPTI_ACTIVITY_KIND_GRAPH_TRACE`, no graph-node events) and only 3 small stand-alone
-kernels per batch (the accuracy-metric updates), whereas a node-level capture lists 127-137 kernels per graph launch, one per
-graph node (checked on a capture made here and on `LOCAL_COMPILE_NODELEVELTRACE`). So `ens.sh` was edited after the final
-captures, or not used for them. Add `--cuda-graph-trace=node` only if you want the per-kernel view inside the compiled graph (the third trace
-of the report's Figure 1). Other flag rationale: CUDA and NVTX tracing only, no CPU sampling or context-switch tracing, because
-those need root and cloud containers do not give it; the capture range is driven by the script's `cudaProfilerStart/Stop`; `-x true` exits when capture stops.
+The repo's [ens.sh](ens.sh) wraps this same command **with `--cuda-graph-trace=node` added** (node-level traces). Use it with the
+venv active; the report is written to the current directory:
+
+```bash
+source .venv/bin/activate && ./ens.sh /path/to/expt.py expt1024     # $1 = script, $2 = output name
+```
+
+Which graph-trace mode to use: the 32 original reports are *graph-level* traces, so the command above (default graph level,
+no flag) is the one that reproduces them. Each of them has one CUDA-graph execution row per captured batch
+(`CUPTI_ACTIVITY_KIND_GRAPH_TRACE`, no graph-node events) and only 3 small stand-alone kernels per batch (the accuracy-metric
+updates). A node-level capture, which is what `ens.sh` produces, lists 127-137 kernels per graph launch, one per graph node
+(checked on a capture made here and on `LOCAL_COMPILE_NODELEVELTRACE`): use it when you want the per-kernel view inside the
+compiled graph (the third trace of the report's Figure 1). So the `ens.sh` in the `old/` archive, which has the node flag, was
+edited after the final captures or not used for them.
+
+Other flag rationale: CUDA and NVTX tracing only, no CPU sampling or context-switch tracing, because those need root and cloud
+containers do not give it; the capture range is driven by the script's `cudaProfilerStart/Stop`; `-x true` exits when capture stops.
 
 **NVTX annotations.** The mainline code adds none of its own. `_prflrs.py` has an NVTX helper (`record_function` ->
 `nvtx.range_push/pop`), but nothing in `ctrl.py`, `expt.py` or `async_load/` calls it. Every NVTX range in the traces, original
@@ -273,7 +294,8 @@ not needed to *write* these. In the report: Figure 2b is the main process, 2c a 
 
 If you still have `old/`, this is what is in it and what to take from it:
 
-- `old/final_tests/` and `old/FINALTESTS/` hold copies of `ctrl.py`, `expt.py`, `async_load/` and `ens.sh`, byte-identical to the repo root.
+- `old/final_tests/` and `old/FINALTESTS/` hold copies of `ctrl.py`, `expt.py`, `async_load/` and `ens.sh` that were byte-identical to the repo root before the
+  2026 edits (cache path, aligned configuration).
   `FINALTESTS/init.sh` and `old/latest_scrips/` are the Runpod setup scripts (they contain a personal email in `git config` lines).
 - `old/findings/final_nsys/nsreps/` holds the **original traces**: `mobilenet_v3_large/` and `efficientnet_b2/`, each with
   `ctrl{8..1024}` and `expt{8..1024}` (32 reports), all captured on an RTX 4090, AMD EPYC 7542, in the Runpod container.

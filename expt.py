@@ -6,24 +6,24 @@ from torchvision import models  # type: ignore
 
 def get_model() -> Module:
     """Get the model."""
-    return models.mobilenet_v3_small(weights=models.MobileNet_V3_Small_Weights.IMAGENET1K_V1)
-    # return models.mobilenet_v3_large(weights=models.MobileNet_V3_Large_Weights.IMAGENET1K_V2)
+    # return models.mobilenet_v3_small(weights=models.MobileNet_V3_Small_Weights.IMAGENET1K_V1)
+    return models.mobilenet_v3_large(weights=models.MobileNet_V3_Large_Weights.IMAGENET1K_V2)
     # return models.efficientnet_b2(weights=models.EfficientNet_B2_Weights.IMAGENET1K_V1)
 
 
 # Profiling config
 COMPILER_ACTIVE = True
-BATCH_SIZE = 4
+BATCH_SIZE = 1024
 DLOADER_NUM_WRKRS = 6  # 9 or below at 1024, possibly at 512.
-N_REPEATS = 1  # 4 at 512, 1024 bs, 2 below.
+N_REPEATS = 4  # 4 at 512, 1024 bs, 2 below.
 
 PROFILER_ACTIVE = True
 TORCH_PROFILE_WORKERS = False
 
 PROFILER_MODE = "nsys"
-WAIT_BATCHES = 15000  # 13000, 7000, 3200, 1650, 900, 450, 450, 250
-WARMUP_BATCHES = 1000
-RECORD_BATCHES = 200  # 300, 300, 300, 150, 75, 75, 50
+WAIT_BATCHES = 250  # 13000, 7000, 3200, 1650, 900, 450, 450, 250
+WARMUP_BATCHES = 100
+RECORD_BATCHES = 50  # 300, 300, 300, 150, 75, 75, 50
 
 TORCH_PROFILER_OUT_DIR = (
     f"./torch_profiler/expt_bs{BATCH_SIZE}_ca{COMPILER_ACTIVE}_dnw{DLOADER_NUM_WRKRS}_withworkers"
@@ -39,7 +39,8 @@ if __name__ == "__main__":
     set_start_method("spawn", force=True)  # type: ignore
 
 
-import time  # noqa: E402  # noqa: E402
+import os  # noqa: E402
+import time  # noqa: E402
 import warnings  # noqa: E402
 
 from tqdm import tqdm  # type:ignore  # noqa: E402
@@ -63,12 +64,19 @@ _N_EPOCHS = 100
 _SPLIT = "validation"
 _DEVICE = torch.device("cuda")
 _IMG_SIZE_STR = f"{_IMG_SIZE}x{_IMG_SIZE}"
+# Cached dataset written by make_cached_vis_dset.py (Places365 val, 224x224 fp16), located relative to this file.
+_CACHE_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "data",
+    f"places365-{_IMG_SIZE_STR}_fp16",
+    _SPLIT,
+)
 _MODEL_DTYPE = torch.float16
 
 
 def get_dloader() -> CudaDataLoader:
     """Get the data loaders for training and validation."""
-    main_train_dset = CachedVisionDataset(cache_dir=f"/dsets/imagenet-1k-{_IMG_SIZE_STR}_fp16/{_SPLIT}/")
+    main_train_dset = CachedVisionDataset(cache_dir=_CACHE_DIR)
     train_dset = RepeatedDataset(main_train_dset, N_REPEATS)
     return CudaDataLoader(
         base_dset=train_dset,
